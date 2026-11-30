@@ -36,3 +36,10 @@ management:
   endpoint:
     health:
       show-details: always
+
+jwt: 
+  issuer: shopflow-auth
+  key-id: shopflow-key-1
+  access-token-ttl: 15m
+  private-key-location: file:${user.home}/.shopflow/keys/private_pkcs8.pem
+  public-key-location: file:${user.home}/.shopflow/keys/public.pem
