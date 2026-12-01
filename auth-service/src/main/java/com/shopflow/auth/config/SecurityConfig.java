@@ -21,7 +21,7 @@ public class SecurityConfig {
                         .requestMatchers("/auth/me", "/auth/logout", "/auth/logout-all", "/auth/change-password")
                         .authenticated()
                         .requestMatchers("/auth/**", "/.well-known/**").permitAll()
-                        .requestMatchers("/actuator/health", "/actuator/info", "/error").permitAll()
+                        .requestMatchers("/actuator/health/**", "/actuator/info", "/error").permitAll()
                         .anyRequest().authenticated())
             .oauth2ResourceServer(oauth2 -> oauth2.jwt(Customizer.withDefaults()));
         return http.build();
