@@ -55,4 +55,14 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(status)
                 .body(ApiError.of(status.value(), error, message, req.getRequestURI()));
     }
+
+    @ExceptionHandler (TooManyRequestsException.class) 
+    public ResponseEntity<ApiError> handleTooManyRequests(TooManyRequestsException ex, HttpServletRequest req) {
+        return build(HttpStatus.TOO_MANY_REQUESTS, ex.getMessage(), req);
+    }
+
+    @ExceptionHandler (InvalidOtpException.class)
+    public ResponseEntity<ApiError> handleInvalidOtp(InvalidOtpException ex, HttpServletRequest req) {
+        return build(HttpStatus.BAD_REQUEST, ex.getMessage(), req);
+    }
 }

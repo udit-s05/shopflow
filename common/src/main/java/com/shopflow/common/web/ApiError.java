@@ -2,7 +2,7 @@ package com.shopflow.common.web;
 import java.time.Instant;
 import java.util.Map;
 
-public record ApiError(int status, String error, String message, String path, Instant timeStamp, Map<String, String> fieldErrors) {
+public record ApiError(int status, String error, String message, String path, Instant timestamp, Map<String, String> fieldErrors) {
     
     public ApiError {
         fieldErrors = fieldErrors == null ? Map.of() : Map.copyOf(fieldErrors);
