@@ -13,6 +13,7 @@ import org.springframework.security.oauth2.jwt.JwtEncoderParameters;
 import org.springframework.stereotype.Service;
 
 import com.shopflow.auth.config.JwtProperties;
+import com.shopflow.auth.dto.TokenResponse;
 import com.shopflow.auth.entity.User;
 
 @Service
@@ -45,5 +46,10 @@ public class TokenService {
                 .build();
 
         return jwtEncoder.encode(JwtEncoderParameters.from(header, claims)).getTokenValue();
+    }
+
+    public TokenResponse issueTokens(User user) {
+        String accessToken = issueAccessToken(user);
+        return new TokenResponse(accessToken, "Bearer", props.accessTokenTtl().toSeconds());
     }
 }

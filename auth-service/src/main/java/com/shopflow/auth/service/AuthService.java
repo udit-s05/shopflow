@@ -1,35 +1,55 @@
 package com.shopflow.auth.service;
 
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Locale;
+import java.util.Optional;
 
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import com.shopflow.auth.dto.LoginRequest;
 import com.shopflow.auth.dto.RegisterRequest;
+import com.shopflow.auth.dto.TokenResponse;
+import com.shopflow.auth.dto.VerifyEmailRequest;
 import com.shopflow.auth.entity.User;
+import com.shopflow.auth.entity.UserStatus;
+import com.shopflow.auth.exception.AccountLockedException;
+import com.shopflow.auth.exception.AccountNotActiveException;
 import com.shopflow.auth.exception.EmailAlreadyExistsException;
+import com.shopflow.auth.exception.InvalidCredentialsException;
+import com.shopflow.auth.exception.InvalidOtpException;
 import com.shopflow.auth.repository.UserRepository;
 import com.shopflow.common.event.OtpPurpose;
 
 @Service
 public class AuthService {
 
+    static final int MAX_FAILED_ATTEMPTS = 5;
+    static final Duration LOCK_DURATION = Duration.ofMinutes(15);
+
+    private static final String DUMMY_HASH = "$2a$12$lqIwab5fMjom7czxZzPIa.PMfvc3mrzDHZHTHBVTqERb45pKP0vzO";
+
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
     private final OtpService otpService;
+    private final TokenService tokenService;
+    private final Clock clock;
 
-    public AuthService(UserRepository userRepository, PasswordEncoder passwordEncoder, OtpService otpService) {
+    public AuthService(UserRepository userRepository, PasswordEncoder passwordEncoder, OtpService otpService, TokenService tokenService, Clock clock) {
         this.userRepository = userRepository;
         this.passwordEncoder = passwordEncoder;
         this.otpService = otpService;
+        this.tokenService = tokenService;
+        this.clock = clock;
     }
 
     @Transactional
     public User register(RegisterRequest request) {
-        String email = request.email().trim().toLowerCase(Locale.ROOT);
-
+        String email = normalizeEmail(request.email());
         if (userRepository.existsByEmail(email)) {
             throw new EmailAlreadyExistsException(email);
         }
@@ -47,5 +67,73 @@ public class AuthService {
 
         otpService.sendOtp(email, OtpPurpose.VERIFY_EMAIL);
         return user;
+    }
+
+    @Transactional
+    public void verifyEmail(VerifyEmailRequest request) {
+        String email = normalizeEmail(request.email());
+
+        otpService.verifyOtp(email, OtpPurpose.VERIFY_EMAIL, request.otp());
+
+        User user = userRepository.findByEmail(email)
+                .orElseThrow(() -> new InvalidOtpException("OTP expired or not requested"));
+
+        if(user.getStatus() == UserStatus.PENDING_VERIFICATION) {
+            user.setStatus(UserStatus.ACTIVE);
+        }
+    }
+
+    public void resendVerification(String rawEmail) {
+        String email = normalizeEmail(rawEmail);
+        userRepository.findByEmail(email)
+                .filter(user -> user.getStatus() == UserStatus.PENDING_VERIFICATION)
+                .ifPresent(user -> otpService.sendOtp(email, OtpPurpose.VERIFY_EMAIL));
+    }
+
+    @Transactional (noRollbackFor = InvalidCredentialsException.class)
+    public TokenResponse login(LoginRequest request) {
+        String email = normalizeEmail(request.email());
+
+        Optional<User> found = userRepository.findByEmail(email);
+        if(found.isEmpty()) {
+            passwordEncoder.matches(request.password(), DUMMY_HASH);
+            throw new InvalidCredentialsException();
+        }
+
+        User user = found.get();
+        Instant now = clock.instant();
+
+        if(user.getLockedUntil() != null && user.getLockedUntil().isAfter(now)) {
+            throw new AccountLockedException();
+        }
+
+        if(user.getPasswordHash() == null || !passwordEncoder.matches(request.password(), user.getPasswordHash())) {
+            recordFailedLogin(user, now);
+            throw new InvalidCredentialsException();
+        }
+
+        if(user.getStatus() != UserStatus.ACTIVE) {
+            throw new AccountNotActiveException(user.getStatus() == UserStatus.PENDING_VERIFICATION
+                    ? "Email not verified" : "Account disabled");
+        }
+
+        user.setFailedLoginAttempts(0);
+        user.setLockedUntil(null);
+        return tokenService.issueTokens(user);
+    }
+
+    private void recordFailedLogin(User user, Instant now) {
+        int attempts = user.getFailedLoginAttempts() + 1;
+        if(attempts >= MAX_FAILED_ATTEMPTS) {
+            user.setLockedUntil(now.plus(LOCK_DURATION));
+            user.setFailedLoginAttempts(0);
+        }
+        else {
+            user.setFailedLoginAttempts(attempts);
+        }
+    }
+    
+    private static String normalizeEmail(String email) {
+        return email.trim().toLowerCase(Locale.ROOT);
     }
 }
