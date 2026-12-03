@@ -110,4 +110,16 @@ class OtpServiceTest {
         verify(redis).delete(ATTEMPTS_KEY);
     }
     
+    @Test 
+    void wrongOtpIsRejectedButCodeIsKept() {
+        when(valueOps.get(OTP_KEY)).thenReturn(OtpService.sha256("123456"));
+        when(valueOps.increment(ATTEMPTS_KEY)).thenReturn(2L);
+        when(redis.getExpire(ATTEMPTS_KEY)).thenReturn(300L);
+
+        assertThatThrownBy(() -> otpService.verifyOtp(EMAIL, PURPOSE, "000000"))
+                .isInstanceOf(InvalidOtpException.class)
+                .hasMessage("Invalid OTP");
+
+        verify(redis, never()).delete(OTP_KEY);
+    }
 }

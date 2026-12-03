@@ -4,67 +4,246 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.Optional;
+
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.security.crypto.password.PasswordEncoder;
 
+import com.shopflow.auth.dto.LoginRequest;
 import com.shopflow.auth.dto.RegisterRequest;
+import com.shopflow.auth.dto.TokenResponse;
+import com.shopflow.auth.dto.VerifyEmailRequest;
 import com.shopflow.auth.entity.Role;
 import com.shopflow.auth.entity.User;
 import com.shopflow.auth.entity.UserStatus;
+import com.shopflow.auth.exception.AccountLockedException;
+import com.shopflow.auth.exception.AccountNotActiveException;
 import com.shopflow.auth.exception.EmailAlreadyExistsException;
+import com.shopflow.auth.exception.InvalidCredentialsException;
+import com.shopflow.auth.exception.InvalidOtpException;
 import com.shopflow.auth.repository.UserRepository;
 import com.shopflow.common.event.OtpPurpose;
 
 @ExtendWith (MockitoExtension.class)
 class AuthServiceTest {
-    
-    @Mock 
+
+    private static final Instant NOW = Instant.parse("2026-12-03T10:00:00Z");
+    private static final String EMAIL = "alice@example.com";
+    private static final String HASH = "hashed-password";
+
+    @Mock
     private UserRepository userRepository;
 
-    @Mock 
+    @Mock
     private PasswordEncoder passwordEncoder;
 
-    @Mock 
+    @Mock
     private OtpService otpService;
 
-    @InjectMocks 
+    @Mock
+    private TokenService tokenService;
+
     private AuthService authService;
 
-    @Test 
+    @BeforeEach
+    void setUp() {
+        Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
+        authService = new AuthService(userRepository, passwordEncoder, otpService, tokenService, clock);
+    }
+
+    private static User user(UserStatus status) {
+        User user = new User();
+        user.setEmail(EMAIL);
+        user.setFullName("Alice");
+        user.setPasswordHash(HASH);
+        user.setStatus(status);
+        return user;
+    }
+
+    // ---------- register ----------
+
+    @Test
     void registerSavesPendingUserWithHashedPasswordAndSendsOtp() {
         RegisterRequest request = new RegisterRequest("Alice@example.com", "secret123", "Alice");
-        when(userRepository.existsByEmail("alice@example.com")).thenReturn(false);
-        when(passwordEncoder.encode("secret123")).thenReturn("hashed-password");
+        when(userRepository.existsByEmail(EMAIL)).thenReturn(false);
+        when(passwordEncoder.encode("secret123")).thenReturn(HASH);
         when(userRepository.saveAndFlush(any(User.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
         User saved = authService.register(request);
 
-        assertThat(saved.getEmail()).isEqualTo("alice@example.com");
+        assertThat(saved.getEmail()).isEqualTo(EMAIL);
         assertThat(saved.getFullName()).isEqualTo("Alice");
-        assertThat(saved.getPasswordHash()).isEqualTo("hashed-password");
+        assertThat(saved.getPasswordHash()).isEqualTo(HASH);
         assertThat(saved.getStatus()).isEqualTo(UserStatus.PENDING_VERIFICATION);
         assertThat(saved.getRole()).isEqualTo(Role.USER);
-        verify(otpService).sendOtp("alice@example.com", OtpPurpose.VERIFY_EMAIL);
+        verify(otpService).sendOtp(EMAIL, OtpPurpose.VERIFY_EMAIL);
     }
 
-    @Test 
+    @Test
     void registerWithExistingEmailThrowsAndSavesNothing() {
-        RegisterRequest request = new RegisterRequest("alice@example.com", "secret123", "Alice");
-        when(userRepository.existsByEmail("alice@example.com")).thenReturn(true);
+        RegisterRequest request = new RegisterRequest(EMAIL, "secret123", "Alice");
+        when(userRepository.existsByEmail(EMAIL)).thenReturn(true);
 
         assertThatThrownBy(() -> authService.register(request))
                 .isInstanceOf(EmailAlreadyExistsException.class);
 
-                verify(passwordEncoder, never()).encode(anyString());
-                verify(userRepository, never()).saveAndFlush(any(User.class));
-                verify(otpService, never()).sendOtp(anyString(), any(OtpPurpose.class));
+        verify(passwordEncoder, never()).encode(anyString());
+        verify(userRepository, never()).saveAndFlush(any(User.class));
+        verify(otpService, never()).sendOtp(anyString(), any(OtpPurpose.class));
+    }
+
+    // ---------- verifyEmail ----------
+
+    @Test
+    void verifyEmailActivatesPendingUser() {
+        User user = user(UserStatus.PENDING_VERIFICATION);
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user));
+
+        authService.verifyEmail(new VerifyEmailRequest("Alice@Example.com", "123456"));
+
+        verify(otpService).verifyOtp(EMAIL, OtpPurpose.VERIFY_EMAIL, "123456");
+        assertThat(user.getStatus()).isEqualTo(UserStatus.ACTIVE);
+    }
+
+    @Test
+    void verifyEmailWithWrongOtpNeverLoadsTheUser() {
+        doThrow(new InvalidOtpException("Invalid OTP"))
+                .when(otpService).verifyOtp(EMAIL, OtpPurpose.VERIFY_EMAIL, "000000");
+
+        assertThatThrownBy(() -> authService.verifyEmail(new VerifyEmailRequest(EMAIL, "000000")))
+                .isInstanceOf(InvalidOtpException.class);
+
+        verify(userRepository, never()).findByEmail(anyString());
+    }
+
+    // ---------- resendVerification ----------
+
+    @Test
+    void resendVerificationSendsNewCodeToPendingUser() {
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user(UserStatus.PENDING_VERIFICATION)));
+
+        authService.resendVerification(" Alice@Example.com ");
+
+        verify(otpService).sendOtp(EMAIL, OtpPurpose.VERIFY_EMAIL);
+    }
+
+    @Test
+    void resendVerificationDoesNothingForActiveOrUnknownEmail() {
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user(UserStatus.ACTIVE)));
+        when(userRepository.findByEmail("nobody@example.com")).thenReturn(Optional.empty());
+
+        authService.resendVerification(EMAIL);
+        authService.resendVerification("nobody@example.com");
+
+        verify(otpService, never()).sendOtp(anyString(), any(OtpPurpose.class));
+    }
+
+    // ---------- login ----------
+
+    @Test
+    void loginWithCorrectPasswordReturnsTokensAndClearsFailures() {
+        User user = user(UserStatus.ACTIVE);
+        user.setFailedLoginAttempts(3);
+        TokenResponse tokens = new TokenResponse("access-token", "Bearer", 900);
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user));
+        when(passwordEncoder.matches("secret123", HASH)).thenReturn(true);
+        when(tokenService.issueTokens(user)).thenReturn(tokens);
+
+        TokenResponse result = authService.login(new LoginRequest("Alice@Example.com", "secret123"));
+
+        assertThat(result).isEqualTo(tokens);
+        assertThat(user.getFailedLoginAttempts()).isZero();
+        assertThat(user.getLockedUntil()).isNull();
+    }
+
+    @Test
+    void loginWithUnknownEmailStillChecksAPasswordAndThrows() {
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> authService.login(new LoginRequest(EMAIL, "secret123")))
+                .isInstanceOf(InvalidCredentialsException.class);
+
+        verify(passwordEncoder).matches(eq("secret123"), anyString());
+        verify(tokenService, never()).issueTokens(any(User.class));
+    }
+
+    @Test
+    void loginWithWrongPasswordCountsTheFailure() {
+        User user = user(UserStatus.ACTIVE);
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user));
+        when(passwordEncoder.matches("wrong-pass1", HASH)).thenReturn(false);
+
+        assertThatThrownBy(() -> authService.login(new LoginRequest(EMAIL, "wrong-pass1")))
+                .isInstanceOf(InvalidCredentialsException.class);
+
+        assertThat(user.getFailedLoginAttempts()).isEqualTo(1);
+        assertThat(user.getLockedUntil()).isNull();
+        verify(tokenService, never()).issueTokens(any(User.class));
+    }
+
+    @Test
+    void fifthWrongPasswordLocksAccountFor15Minutes() {
+        User user = user(UserStatus.ACTIVE);
+        user.setFailedLoginAttempts(4);
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user));
+        when(passwordEncoder.matches("wrong-pass1", HASH)).thenReturn(false);
+
+        assertThatThrownBy(() -> authService.login(new LoginRequest(EMAIL, "wrong-pass1")))
+                .isInstanceOf(InvalidCredentialsException.class);
+
+        assertThat(user.getLockedUntil()).isEqualTo(NOW.plus(Duration.ofMinutes(15)));
+        assertThat(user.getFailedLoginAttempts()).isZero();
+    }
+
+    @Test
+    void lockedAccountIsRejectedWithoutCheckingThePassword() {
+        User user = user(UserStatus.ACTIVE);
+        user.setLockedUntil(NOW.plus(Duration.ofMinutes(5)));
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user));
+
+        assertThatThrownBy(() -> authService.login(new LoginRequest(EMAIL, "secret123")))
+                .isInstanceOf(AccountLockedException.class);
+
+        verify(passwordEncoder, never()).matches(anyString(), anyString());
+    }
+
+    @Test
+    void expiredLockAllowsLoginAgain() {
+        User user = user(UserStatus.ACTIVE);
+        user.setLockedUntil(NOW.minus(Duration.ofMinutes(1)));
+        TokenResponse tokens = new TokenResponse("access-token", "Bearer", 900);
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user));
+        when(passwordEncoder.matches("secret123", HASH)).thenReturn(true);
+        when(tokenService.issueTokens(user)).thenReturn(tokens);
+
+        assertThat(authService.login(new LoginRequest(EMAIL, "secret123"))).isEqualTo(tokens);
+        assertThat(user.getLockedUntil()).isNull();
+    }
+
+    @Test
+    void unverifiedUserWithCorrectPasswordIsToldToVerify() {
+        User user = user(UserStatus.PENDING_VERIFICATION);
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user));
+        when(passwordEncoder.matches("secret123", HASH)).thenReturn(true);
+
+        assertThatThrownBy(() -> authService.login(new LoginRequest(EMAIL, "secret123")))
+                .isInstanceOf(AccountNotActiveException.class)
+                .hasMessage("Email not verified");
+
+        verify(tokenService, never()).issueTokens(any(User.class));
     }
 }

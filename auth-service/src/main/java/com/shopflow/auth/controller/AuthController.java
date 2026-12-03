@@ -4,8 +4,13 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 
+import com.shopflow.auth.dto.LoginRequest;
+import com.shopflow.auth.dto.MessageResponse;
 import com.shopflow.auth.dto.RegisterRequest;
 import com.shopflow.auth.dto.RegisterResponse;
+import com.shopflow.auth.dto.ResendVerificationRequest;
+import com.shopflow.auth.dto.TokenResponse;
+import com.shopflow.auth.dto.VerifyEmailRequest;
 import com.shopflow.auth.service.AuthService;
 
 import jakarta.validation.Valid;
@@ -31,4 +36,20 @@ public class AuthController {
         return RegisterResponse.from(authService.register(request));
     }
     
+    @PostMapping("/verify-email")
+    public MessageResponse verifyEmail(@Valid @RequestBody VerifyEmailRequest request) {
+        authService.verifyEmail(request);
+        return new MessageResponse("Email verified successfully. You can now log in.");
+    }
+    
+    @PostMapping("/resend-verification")
+    public MessageResponse resendVerification(@Valid @RequestBody ResendVerificationRequest request) {
+        authService.resendVerification(request.email());
+        return new MessageResponse("If the account exists and is not verified, a new code has been sent.");
+    }
+    
+    @PostMapping("/login")
+    public TokenResponse login(@Valid @RequestBody LoginRequest request) {
+        return authService.login(request);
+    }
 }
