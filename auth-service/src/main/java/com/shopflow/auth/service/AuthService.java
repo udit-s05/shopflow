@@ -22,6 +22,7 @@ import com.shopflow.auth.exception.AccountNotActiveException;
 import com.shopflow.auth.exception.EmailAlreadyExistsException;
 import com.shopflow.auth.exception.InvalidCredentialsException;
 import com.shopflow.auth.exception.InvalidOtpException;
+import com.shopflow.auth.exception.InvalidRefreshTokenException;
 import com.shopflow.auth.repository.UserRepository;
 import com.shopflow.common.event.OtpPurpose;
 
@@ -37,13 +38,15 @@ public class AuthService {
     private final PasswordEncoder passwordEncoder;
     private final OtpService otpService;
     private final TokenService tokenService;
+    private final RefreshTokenService refreshTokenService;
     private final Clock clock;
 
-    public AuthService(UserRepository userRepository, PasswordEncoder passwordEncoder, OtpService otpService, TokenService tokenService, Clock clock) {
+    public AuthService(UserRepository userRepository, PasswordEncoder passwordEncoder, OtpService otpService, TokenService tokenService, RefreshTokenService refreshTokenService, Clock clock) {
         this.userRepository = userRepository;
         this.passwordEncoder = passwordEncoder;
         this.otpService = otpService;
         this.tokenService = tokenService;
+        this.refreshTokenService = refreshTokenService;
         this.clock = clock;
     }
 
@@ -121,6 +124,17 @@ public class AuthService {
         user.setLockedUntil(null);
         return tokenService.issueTokens(user);
     }
+
+    @Transactional (noRollbackFor = InvalidRefreshTokenException.class) 
+    public TokenResponse refresh(String rawRefreshToken) {
+        RefreshTokenService.Rotation rotation = refreshTokenService.rotate(rawRefreshToken);
+
+        User user = userRepository.findById(rotation.userId())
+                  .filter(found -> found.getStatus() == UserStatus.ACTIVE)
+                  .orElseThrow(InvalidRefreshTokenException::new);
+
+        return tokenService.withRefreshToken(user, rotation.newToken());
+    } 
 
     private void recordFailedLogin(User user, Instant now) {
         int attempts = user.getFailedLoginAttempts() + 1;

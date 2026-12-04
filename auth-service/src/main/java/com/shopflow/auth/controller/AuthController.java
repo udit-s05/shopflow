@@ -6,6 +6,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import com.shopflow.auth.dto.LoginRequest;
 import com.shopflow.auth.dto.MessageResponse;
+import com.shopflow.auth.dto.RefreshRequest;
 import com.shopflow.auth.dto.RegisterRequest;
 import com.shopflow.auth.dto.RegisterResponse;
 import com.shopflow.auth.dto.ResendVerificationRequest;
@@ -52,4 +53,10 @@ public class AuthController {
     public TokenResponse login(@Valid @RequestBody LoginRequest request) {
         return authService.login(request);
     }
+
+    @PostMapping("/refresh")
+    public TokenResponse refresh(@Valid @RequestBody RefreshRequest request) {
+        return authService.refresh(request.refreshToken());
+    }
+    
 }

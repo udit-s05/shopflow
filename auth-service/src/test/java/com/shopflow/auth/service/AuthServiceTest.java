@@ -15,6 +15,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.Optional;
+import java.util.UUID;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -35,6 +36,7 @@ import com.shopflow.auth.exception.AccountNotActiveException;
 import com.shopflow.auth.exception.EmailAlreadyExistsException;
 import com.shopflow.auth.exception.InvalidCredentialsException;
 import com.shopflow.auth.exception.InvalidOtpException;
+import com.shopflow.auth.exception.InvalidRefreshTokenException;
 import com.shopflow.auth.repository.UserRepository;
 import com.shopflow.common.event.OtpPurpose;
 
@@ -57,12 +59,15 @@ class AuthServiceTest {
     @Mock
     private TokenService tokenService;
 
+    @Mock
+    private RefreshTokenService refreshTokenService;
+
     private AuthService authService;
 
     @BeforeEach
     void setUp() {
         Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
-        authService = new AuthService(userRepository, passwordEncoder, otpService, tokenService, clock);
+        authService = new AuthService(userRepository, passwordEncoder, otpService, tokenService, refreshTokenService, clock);
     }
 
     private static User user(UserStatus status) {
@@ -158,7 +163,7 @@ class AuthServiceTest {
     void loginWithCorrectPasswordReturnsTokensAndClearsFailures() {
         User user = user(UserStatus.ACTIVE);
         user.setFailedLoginAttempts(3);
-        TokenResponse tokens = new TokenResponse("access-token", "Bearer", 900);
+        TokenResponse tokens = new TokenResponse("access-token", "refresh-token", "Bearer", 900);
         when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user));
         when(passwordEncoder.matches("secret123", HASH)).thenReturn(true);
         when(tokenService.issueTokens(user)).thenReturn(tokens);
@@ -225,7 +230,7 @@ class AuthServiceTest {
     void expiredLockAllowsLoginAgain() {
         User user = user(UserStatus.ACTIVE);
         user.setLockedUntil(NOW.minus(Duration.ofMinutes(1)));
-        TokenResponse tokens = new TokenResponse("access-token", "Bearer", 900);
+        TokenResponse tokens = new TokenResponse("access-token", "refresh-token", "Bearer", 900);
         when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user));
         when(passwordEncoder.matches("secret123", HASH)).thenReturn(true);
         when(tokenService.issueTokens(user)).thenReturn(tokens);
@@ -245,5 +250,31 @@ class AuthServiceTest {
                 .hasMessage("Email not verified");
 
         verify(tokenService, never()).issueTokens(any(User.class));
+    }
+
+    // ---------- refresh ----------
+
+    @Test
+    void refreshReturnsANewPairForAnActiveUser() {
+        UUID userId = UUID.randomUUID();
+        User user = user(UserStatus.ACTIVE);
+        TokenResponse tokens = new TokenResponse("access-token", "new-refresh", "Bearer", 900);
+        when(refreshTokenService.rotate("old-refresh")).thenReturn(new RefreshTokenService.Rotation(userId, "new-refresh"));
+        when(userRepository.findById(userId)).thenReturn(Optional.of(user));
+        when(tokenService.withRefreshToken(user, "new-refresh")).thenReturn(tokens);
+
+        assertThat(authService.refresh("old-refresh")).isEqualTo(tokens);
+    }
+
+    @Test
+    void refreshForADisabledUserIsRejected() {
+        UUID userId = UUID.randomUUID();
+        when(refreshTokenService.rotate("old-refresh")).thenReturn(new RefreshTokenService.Rotation(userId, "new-refresh"));
+        when(userRepository.findById(userId)).thenReturn(Optional.of(user(UserStatus.DISABLED)));
+
+        assertThatThrownBy(() -> authService.refresh("old-refresh"))
+                .isInstanceOf(InvalidRefreshTokenException.class);
+
+        verify(tokenService, never()).withRefreshToken(any(User.class), anyString());
     }
 }
