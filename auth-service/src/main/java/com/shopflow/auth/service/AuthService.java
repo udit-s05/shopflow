@@ -92,10 +92,7 @@ public class AuthService {
     }
 
     public void resendVerification(String rawEmail) {
-        String email = normalizeEmail(rawEmail);
-        userRepository.findByEmail(email)
-                .filter(user -> user.getStatus() == UserStatus.PENDING_VERIFICATION)
-                .ifPresent(user -> otpService.sendOtp(email, OtpPurpose.VERIFY_EMAIL));
+        sendOtpIfStatus(rawEmail, UserStatus.PENDING_VERIFICATION, OtpPurpose.VERIFY_EMAIL);
     }
 
     @Transactional (noRollbackFor = InvalidCredentialsException.class)
@@ -142,7 +139,7 @@ public class AuthService {
     } 
 
     public void requestLoginOtp(String rawEmail) {
-        sendOtpIfActive(rawEmail, OtpPurpose.LOGIN);
+        sendOtpIfStatus(rawEmail, UserStatus.ACTIVE, OtpPurpose.LOGIN);
     }
 
     @Transactional
@@ -156,7 +153,7 @@ public class AuthService {
     }
 
     public void forgotPassword(String rawEmail) {
-        sendOtpIfActive(rawEmail, OtpPurpose.RESET_PASSWORD);
+        sendOtpIfStatus(rawEmail, UserStatus.ACTIVE, OtpPurpose.RESET_PASSWORD);
     }
 
     @Transactional
@@ -175,11 +172,16 @@ public class AuthService {
         eventPublisher.publishEvent(PasswordChangedEvent.of(user.getId(), user.getEmail()));
     }
 
-    private void sendOtpIfActive(String rawEmail, OtpPurpose purpose) {
+    private void sendOtpIfStatus(String rawEmail, UserStatus requiredStaus, OtpPurpose purpose) {
         String email = normalizeEmail(rawEmail);
-        userRepository.findByEmail(email)
-                .filter(user -> user.getStatus() == UserStatus.ACTIVE)
-                .ifPresent(user -> otpService.sendOtp(email, purpose));
+        boolean matches = userRepository.findByEmail(email)
+                .filter(user -> user.getStatus() == requiredStaus)
+                .isPresent();
+        if(matches) {
+            otpService.sendOtp(email, purpose);
+        } else {
+            otpService.checkRequestLimit(email);
+        }
     }
 
     private User findActiveUser(String email) {
