@@ -158,4 +158,13 @@ class RefreshTokenServiceTest {
         verify(repository, never()).save(any(RefreshToken.class));
         verify(repository, never()).revokeFamily(any(UUID.class));
     }
+
+    // ---------- revokeAllForUser ----------
+
+    @Test
+    void revokeAllForUserRevokesEveryActiveTokenOfThatUser() {
+        when(repository.revokeAllForUser(USER_ID)).thenReturn(3);
+
+        assertThat(refreshTokenService.revokeAllForUser(USER_ID)).isEqualTo(3);
+    }
 }

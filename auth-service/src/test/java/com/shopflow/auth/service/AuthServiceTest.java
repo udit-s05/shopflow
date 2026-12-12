@@ -8,6 +8,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.time.Clock;
@@ -20,14 +21,17 @@ import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.security.crypto.password.PasswordEncoder;
 
 import com.shopflow.auth.dto.LoginRequest;
 import com.shopflow.auth.dto.RegisterRequest;
+import com.shopflow.auth.dto.ResetPasswordRequest;
 import com.shopflow.auth.dto.TokenResponse;
-import com.shopflow.auth.dto.VerifyEmailRequest;
+import com.shopflow.auth.dto.EmailOtpRequest;
 import com.shopflow.auth.entity.Role;
 import com.shopflow.auth.entity.User;
 import com.shopflow.auth.entity.UserStatus;
@@ -39,6 +43,7 @@ import com.shopflow.auth.exception.InvalidOtpException;
 import com.shopflow.auth.exception.InvalidRefreshTokenException;
 import com.shopflow.auth.repository.UserRepository;
 import com.shopflow.common.event.OtpPurpose;
+import com.shopflow.common.event.PasswordChangedEvent;
 
 @ExtendWith (MockitoExtension.class)
 class AuthServiceTest {
@@ -62,12 +67,15 @@ class AuthServiceTest {
     @Mock
     private RefreshTokenService refreshTokenService;
 
+    @Mock
+    private ApplicationEventPublisher eventPublisher;
+
     private AuthService authService;
 
     @BeforeEach
     void setUp() {
         Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
-        authService = new AuthService(userRepository, passwordEncoder, otpService, tokenService, refreshTokenService, clock);
+        authService = new AuthService(userRepository, passwordEncoder, otpService, tokenService, refreshTokenService, clock, eventPublisher);
     }
 
     private static User user(UserStatus status) {
@@ -118,7 +126,7 @@ class AuthServiceTest {
         User user = user(UserStatus.PENDING_VERIFICATION);
         when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user));
 
-        authService.verifyEmail(new VerifyEmailRequest("Alice@Example.com", "123456"));
+        authService.verifyEmail(new EmailOtpRequest("Alice@Example.com", "123456"));
 
         verify(otpService).verifyOtp(EMAIL, OtpPurpose.VERIFY_EMAIL, "123456");
         assertThat(user.getStatus()).isEqualTo(UserStatus.ACTIVE);
@@ -129,7 +137,7 @@ class AuthServiceTest {
         doThrow(new InvalidOtpException("Invalid OTP"))
                 .when(otpService).verifyOtp(EMAIL, OtpPurpose.VERIFY_EMAIL, "000000");
 
-        assertThatThrownBy(() -> authService.verifyEmail(new VerifyEmailRequest(EMAIL, "000000")))
+        assertThatThrownBy(() -> authService.verifyEmail(new EmailOtpRequest(EMAIL, "000000")))
                 .isInstanceOf(InvalidOtpException.class);
 
         verify(userRepository, never()).findByEmail(anyString());
@@ -276,5 +284,97 @@ class AuthServiceTest {
                 .isInstanceOf(InvalidRefreshTokenException.class);
 
         verify(tokenService, never()).withRefreshToken(any(User.class), anyString());
+    }
+
+    // ---------- OTP login ----------
+
+    @Test
+    void requestLoginOtpSendsCodeToActiveUser() {
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user(UserStatus.ACTIVE)));
+
+        authService.requestLoginOtp(" Alice@Example.com ");
+
+        verify(otpService).sendOtp(EMAIL, OtpPurpose.LOGIN);
+    }
+
+    @Test
+    void requestLoginOtpIgnoresUnknownOrUnverifiedEmail() {
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user(UserStatus.PENDING_VERIFICATION)));
+        when(userRepository.findByEmail("nobody@example.com")).thenReturn(Optional.empty());
+
+        authService.requestLoginOtp(EMAIL);
+        authService.requestLoginOtp("nobody@example.com");
+
+        verify(otpService, never()).sendOtp(anyString(), any(OtpPurpose.class));
+    }
+
+    @Test
+    void loginWithOtpReturnsTokensForActiveUser() {
+        User user = user(UserStatus.ACTIVE);
+        TokenResponse tokens = new TokenResponse("access-token", "refresh-token", "Bearer", 900);
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user));
+        when(tokenService.issueTokens(user)).thenReturn(tokens);
+
+        assertThat(authService.loginWithOtp(new EmailOtpRequest("Alice@Example.com", "123456"))).isEqualTo(tokens);
+        verify(otpService).verifyOtp(EMAIL, OtpPurpose.LOGIN, "123456");
+    }
+
+    @Test
+    void loginWithWrongOtpNeverIssuesTokens() {
+        doThrow(new InvalidOtpException("Invalid OTP"))
+                .when(otpService).verifyOtp(EMAIL, OtpPurpose.LOGIN, "000000");
+
+        assertThatThrownBy(() -> authService.loginWithOtp(new EmailOtpRequest(EMAIL, "000000")))
+                .isInstanceOf(InvalidOtpException.class);
+
+        verify(userRepository, never()).findByEmail(anyString());
+        verify(tokenService, never()).issueTokens(any(User.class));
+    }
+
+    // ---------- forgot / reset password ----------
+
+    @Test
+    void forgotPasswordSendsResetCodeToActiveUser() {
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user(UserStatus.ACTIVE)));
+
+        authService.forgotPassword(EMAIL);
+
+        verify(otpService).sendOtp(EMAIL, OtpPurpose.RESET_PASSWORD);
+    }
+
+    @Test
+    void resetPasswordChangesHashClearsLockoutRevokesTokensAndPublishesEvent() {
+        UUID userId = UUID.randomUUID();
+        User user = user(UserStatus.ACTIVE);
+        user.setId(userId);
+        user.setFailedLoginAttempts(3);
+        user.setLockedUntil(NOW.plus(Duration.ofMinutes(10)));
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user));
+        when(passwordEncoder.encode("newSecret1")).thenReturn("new-hash");
+
+        authService.resetPassword(new ResetPasswordRequest("Alice@Example.com", "123456", "newSecret1"));
+
+        verify(otpService).verifyOtp(EMAIL, OtpPurpose.RESET_PASSWORD, "123456");
+        assertThat(user.getPasswordHash()).isEqualTo("new-hash");
+        assertThat(user.getFailedLoginAttempts()).isZero();
+        assertThat(user.getLockedUntil()).isNull();
+        verify(refreshTokenService).revokeAllForUser(userId);
+
+        ArgumentCaptor<PasswordChangedEvent> event = ArgumentCaptor.forClass(PasswordChangedEvent.class);
+        verify(eventPublisher).publishEvent(event.capture());
+        assertThat(event.getValue().userId()).isEqualTo(userId);
+        assertThat(event.getValue().email()).isEqualTo(EMAIL);
+    }
+
+    @Test
+    void resetPasswordWithWrongOtpChangesNothing() {
+        doThrow(new InvalidOtpException("Invalid OTP"))
+                .when(otpService).verifyOtp(EMAIL, OtpPurpose.RESET_PASSWORD, "000000");
+
+        assertThatThrownBy(() -> authService.resetPassword(new ResetPasswordRequest(EMAIL, "000000", "newSecret1")))
+                .isInstanceOf(InvalidOtpException.class);
+
+        verify(passwordEncoder, never()).encode(anyString());
+        verifyNoInteractions(refreshTokenService, eventPublisher);
     }
 }

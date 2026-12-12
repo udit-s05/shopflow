@@ -6,6 +6,7 @@ import java.time.Instant;
 import java.util.Locale;
 import java.util.Optional;
 
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
@@ -13,8 +14,9 @@ import org.springframework.transaction.annotation.Transactional;
 
 import com.shopflow.auth.dto.LoginRequest;
 import com.shopflow.auth.dto.RegisterRequest;
+import com.shopflow.auth.dto.ResetPasswordRequest;
 import com.shopflow.auth.dto.TokenResponse;
-import com.shopflow.auth.dto.VerifyEmailRequest;
+import com.shopflow.auth.dto.EmailOtpRequest;
 import com.shopflow.auth.entity.User;
 import com.shopflow.auth.entity.UserStatus;
 import com.shopflow.auth.exception.AccountLockedException;
@@ -25,6 +27,7 @@ import com.shopflow.auth.exception.InvalidOtpException;
 import com.shopflow.auth.exception.InvalidRefreshTokenException;
 import com.shopflow.auth.repository.UserRepository;
 import com.shopflow.common.event.OtpPurpose;
+import com.shopflow.common.event.PasswordChangedEvent;
 
 @Service
 public class AuthService {
@@ -40,14 +43,16 @@ public class AuthService {
     private final TokenService tokenService;
     private final RefreshTokenService refreshTokenService;
     private final Clock clock;
+    private final ApplicationEventPublisher eventPublisher;
 
-    public AuthService(UserRepository userRepository, PasswordEncoder passwordEncoder, OtpService otpService, TokenService tokenService, RefreshTokenService refreshTokenService, Clock clock) {
+    public AuthService(UserRepository userRepository, PasswordEncoder passwordEncoder, OtpService otpService, TokenService tokenService, RefreshTokenService refreshTokenService, Clock clock, ApplicationEventPublisher eventPublisher) {
         this.userRepository = userRepository;
         this.passwordEncoder = passwordEncoder;
         this.otpService = otpService;
         this.tokenService = tokenService;
         this.refreshTokenService = refreshTokenService;
         this.clock = clock;
+        this.eventPublisher = eventPublisher;
     }
 
     @Transactional
@@ -73,7 +78,7 @@ public class AuthService {
     }
 
     @Transactional
-    public void verifyEmail(VerifyEmailRequest request) {
+    public void verifyEmail(EmailOtpRequest request) {
         String email = normalizeEmail(request.email());
 
         otpService.verifyOtp(email, OtpPurpose.VERIFY_EMAIL, request.otp());
@@ -135,6 +140,53 @@ public class AuthService {
 
         return tokenService.withRefreshToken(user, rotation.newToken());
     } 
+
+    public void requestLoginOtp(String rawEmail) {
+        sendOtpIfActive(rawEmail, OtpPurpose.LOGIN);
+    }
+
+    @Transactional
+    public TokenResponse loginWithOtp(EmailOtpRequest request) {
+        String email = normalizeEmail(request.email());
+
+        otpService.verifyOtp(email, OtpPurpose.LOGIN, request.otp());
+
+        User user = findActiveUser(email);
+        return tokenService.issueTokens(user);
+    }
+
+    public void forgotPassword(String rawEmail) {
+        sendOtpIfActive(rawEmail, OtpPurpose.RESET_PASSWORD);
+    }
+
+    @Transactional
+    public void resetPassword(ResetPasswordRequest request) {
+        String email = normalizeEmail(request.email());
+
+        otpService.verifyOtp(email, OtpPurpose.RESET_PASSWORD, request.otp());
+
+        User user = findActiveUser(email);
+        user.setPasswordHash(passwordEncoder.encode(request.newPassword()));
+        user.setFailedLoginAttempts(0);
+        user.setLockedUntil(null);
+
+        refreshTokenService.revokeAllForUser(user.getId());
+
+        eventPublisher.publishEvent(PasswordChangedEvent.of(user.getId(), user.getEmail()));
+    }
+
+    private void sendOtpIfActive(String rawEmail, OtpPurpose purpose) {
+        String email = normalizeEmail(rawEmail);
+        userRepository.findByEmail(email)
+                .filter(user -> user.getStatus() == UserStatus.ACTIVE)
+                .ifPresent(user -> otpService.sendOtp(email, purpose));
+    }
+
+    private User findActiveUser(String email) {
+        return userRepository.findByEmail(email)
+                .filter(user -> user.getStatus() == UserStatus.ACTIVE)
+                .orElseThrow(() -> new InvalidOtpException("OTP expired or not requested"));
+    }
 
     private void recordFailedLogin(User user, Instant now) {
         int attempts = user.getFailedLoginAttempts() + 1;

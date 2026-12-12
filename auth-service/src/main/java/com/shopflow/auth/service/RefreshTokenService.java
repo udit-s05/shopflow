@@ -79,4 +79,8 @@ public class RefreshTokenService {
     private record StoredToken(UUID id, String rawToken) {
 
     }
+
+    public int revokeAllForUser(UUID userId) {
+        return repository.revokeAllForUser(userId);
+    }
 }

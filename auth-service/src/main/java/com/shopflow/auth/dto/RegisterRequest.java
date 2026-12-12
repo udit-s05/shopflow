@@ -1,5 +1,7 @@
 package com.shopflow.auth.dto;
 
+import com.shopflow.auth.validation.StrongPassword;
+
 import jakarta.validation.constraints.Email;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Pattern;
@@ -12,10 +14,7 @@ public record RegisterRequest(
     @Size (max = 255)
     String email,
 
-    @NotBlank 
-    @Size (min = 8, max = 72)
-        @Pattern(regexp = "^(?=.*[A-Za-z])(?=.*\\d).+$",
-                message = "must contain at least one letter and one digit")
+    @StrongPassword
         String password,
 
         @NotBlank 

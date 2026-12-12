@@ -9,9 +9,10 @@ import com.shopflow.auth.dto.MessageResponse;
 import com.shopflow.auth.dto.RefreshRequest;
 import com.shopflow.auth.dto.RegisterRequest;
 import com.shopflow.auth.dto.RegisterResponse;
-import com.shopflow.auth.dto.ResendVerificationRequest;
+import com.shopflow.auth.dto.ResetPasswordRequest;
+import com.shopflow.auth.dto.EmailRequest;
 import com.shopflow.auth.dto.TokenResponse;
-import com.shopflow.auth.dto.VerifyEmailRequest;
+import com.shopflow.auth.dto.EmailOtpRequest;
 import com.shopflow.auth.service.AuthService;
 
 import jakarta.validation.Valid;
@@ -38,13 +39,13 @@ public class AuthController {
     }
     
     @PostMapping("/verify-email")
-    public MessageResponse verifyEmail(@Valid @RequestBody VerifyEmailRequest request) {
+    public MessageResponse verifyEmail(@Valid @RequestBody EmailOtpRequest request) {
         authService.verifyEmail(request);
         return new MessageResponse("Email verified successfully. You can now log in.");
     }
     
     @PostMapping("/resend-verification")
-    public MessageResponse resendVerification(@Valid @RequestBody ResendVerificationRequest request) {
+    public MessageResponse resendVerification(@Valid @RequestBody EmailRequest request) {
         authService.resendVerification(request.email());
         return new MessageResponse("If the account exists and is not verified, a new code has been sent.");
     }
@@ -59,4 +60,27 @@ public class AuthController {
         return authService.refresh(request.refreshToken());
     }
     
+    @PostMapping("/otp/request")
+    public MessageResponse requestLoginOtp(@Valid@RequestBody EmailRequest request) {
+        authService.requestLoginOtp(request.email());
+        return new MessageResponse("If the account exists, a login code has been sent.");
+    }  
+    
+    @PostMapping("/otp/verify")
+    public TokenResponse loginWithOtp(@Valid @RequestBody EmailOtpRequest request) {
+        return authService.loginWithOtp(request);
+    }
+
+    @PostMapping("/forgot-password")
+    public MessageResponse forgotPassword(@Valid @RequestBody EmailRequest  request) {
+        authService.forgotPassword(request.email());
+        return new MessageResponse("If the account exists, a password reset code has been sent.");        
+    }
+    
+
+    @PostMapping("/reset-password")
+    public MessageResponse resetPassword(@Valid @RequestBody ResetPasswordRequest request) {
+        authService.resetPassword(request);
+        return new MessageResponse("Password changed. Please log in with your new password.");
+    }
 }
