@@ -26,7 +26,9 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.oauth2.jwt.Jwt;
 
+import com.shopflow.auth.dto.ChangePasswordRequest;
 import com.shopflow.auth.dto.LoginRequest;
 import com.shopflow.auth.dto.RegisterRequest;
 import com.shopflow.auth.dto.ResetPasswordRequest;
@@ -38,6 +40,7 @@ import com.shopflow.auth.entity.UserStatus;
 import com.shopflow.auth.exception.AccountLockedException;
 import com.shopflow.auth.exception.AccountNotActiveException;
 import com.shopflow.auth.exception.EmailAlreadyExistsException;
+import com.shopflow.auth.exception.IncorrectPasswordException;
 import com.shopflow.auth.exception.InvalidCredentialsException;
 import com.shopflow.auth.exception.InvalidOtpException;
 import com.shopflow.auth.exception.InvalidRefreshTokenException;
@@ -70,12 +73,15 @@ class AuthServiceTest {
     @Mock
     private ApplicationEventPublisher eventPublisher;
 
+    @Mock
+    private TokenRevocationService tokenRevocationService;
+
     private AuthService authService;
 
     @BeforeEach
     void setUp() {
         Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
-        authService = new AuthService(userRepository, passwordEncoder, otpService, tokenService, refreshTokenService, clock, eventPublisher);
+        authService = new AuthService(userRepository, passwordEncoder, otpService, tokenService, refreshTokenService, clock, eventPublisher, tokenRevocationService);
     }
 
     private static User user(UserStatus status) {
@@ -359,6 +365,7 @@ class AuthServiceTest {
         assertThat(user.getFailedLoginAttempts()).isZero();
         assertThat(user.getLockedUntil()).isNull();
         verify(refreshTokenService).revokeAllForUser(userId);
+        verify(tokenRevocationService).revokeAllAccessTokens(userId);
 
         ArgumentCaptor<PasswordChangedEvent> event = ArgumentCaptor.forClass(PasswordChangedEvent.class);
         verify(eventPublisher).publishEvent(event.capture());
@@ -375,6 +382,106 @@ class AuthServiceTest {
                 .isInstanceOf(InvalidOtpException.class);
 
         verify(passwordEncoder, never()).encode(anyString());
-        verifyNoInteractions(refreshTokenService, eventPublisher);
+        verifyNoInteractions(refreshTokenService, tokenRevocationService, eventPublisher);
+    }
+
+    // ---------- logout ----------
+
+    @Test
+    void logoutDenylistsTheAccessTokenAndRevokesOnlyThatSession() {
+        UUID userId = UUID.randomUUID();
+        Instant expiresAt = NOW.plus(Duration.ofMinutes(10));
+        Jwt accessToken = Jwt.withTokenValue("access-token")
+                .header("alg", "RS256")
+                .subject(userId.toString())
+                .jti("access-jti")
+                .issuedAt(NOW.minus(Duration.ofMinutes(5)))
+                .expiresAt(expiresAt)
+                .build();
+
+        authService.logout(accessToken, "refresh-token");
+
+        verify(tokenRevocationService).revokeAccessToken("access-jti", expiresAt);
+        verify(refreshTokenService).revokeSession("refresh-token", userId);
+        verify(refreshTokenService, never()).revokeAllForUser(any(UUID.class));
+        verify(tokenRevocationService, never()).revokeAllAccessTokens(any(UUID.class));
+    }
+
+    @Test
+    void logoutAllRevokesEveryRefreshTokenAndEveryAccessToken() {
+        UUID userId = UUID.randomUUID();
+
+        authService.logoutAll(userId);
+
+        verify(refreshTokenService).revokeAllForUser(userId);
+        verify(tokenRevocationService).revokeAllAccessTokens(userId);
+    }
+
+    // ---------- change password ----------
+
+    @Test
+    void changePasswordWithCorrectCurrentPasswordAppliesTheNewOneEverywhere() {
+        UUID userId = UUID.randomUUID();
+        User user = user(UserStatus.ACTIVE);
+        user.setId(userId);
+        user.setFailedLoginAttempts(2);
+        when(userRepository.findById(userId)).thenReturn(Optional.of(user));
+        when(passwordEncoder.matches("secret123", HASH)).thenReturn(true);
+        when(passwordEncoder.encode("newSecret1")).thenReturn("new-hash");
+
+        authService.changePassword(userId, new ChangePasswordRequest("secret123", "newSecret1"));
+
+        assertThat(user.getPasswordHash()).isEqualTo("new-hash");
+        assertThat(user.getFailedLoginAttempts()).isZero();
+        verify(refreshTokenService).revokeAllForUser(userId);
+        verify(tokenRevocationService).revokeAllAccessTokens(userId);
+        verify(eventPublisher).publishEvent(any(PasswordChangedEvent.class));
+    }
+
+    @Test
+    void changePasswordWithWrongCurrentPasswordChangesNothing() {
+        UUID userId = UUID.randomUUID();
+        User user = user(UserStatus.ACTIVE);
+        when(userRepository.findById(userId)).thenReturn(Optional.of(user));
+        when(passwordEncoder.matches("wrong-pass1", HASH)).thenReturn(false);
+
+        assertThatThrownBy(() -> authService.changePassword(userId, new ChangePasswordRequest("wrong-pass1", "newSecret1")))
+                .isInstanceOf(IncorrectPasswordException.class);
+
+        assertThat(user.getPasswordHash()).isEqualTo(HASH);
+        verify(passwordEncoder, never()).encode(anyString());
+        verifyNoInteractions(refreshTokenService, tokenRevocationService, eventPublisher);
+    }
+
+    @Test
+    void changePasswordForADisabledUserIsRejectedWithoutCheckingThePassword() {
+        UUID userId = UUID.randomUUID();
+        when(userRepository.findById(userId)).thenReturn(Optional.of(user(UserStatus.DISABLED)));
+
+        assertThatThrownBy(() -> authService.changePassword(userId, new ChangePasswordRequest("secret123", "newSecret1")))
+                .isInstanceOf(InvalidCredentialsException.class);
+
+        verify(passwordEncoder, never()).matches(anyString(), anyString());
+        verify(passwordEncoder, never()).encode(anyString());
+    }
+
+    // ---------- me ----------
+
+    @Test
+    void getProfileReturnsTheUserFromTheTokenSubject() {
+        UUID userId = UUID.randomUUID();
+        User user = user(UserStatus.ACTIVE);
+        when(userRepository.findById(userId)).thenReturn(Optional.of(user));
+
+        assertThat(authService.getProfile(userId)).isSameAs(user);
+    }
+
+    @Test
+    void getProfileForADeletedUserIsRejected() {
+        UUID userId = UUID.randomUUID();
+        when(userRepository.findById(userId)).thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> authService.getProfile(userId))
+                .isInstanceOf(InvalidCredentialsException.class);
     }
 }

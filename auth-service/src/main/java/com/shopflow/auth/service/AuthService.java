@@ -5,7 +5,9 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.UUID;
 
+import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -16,12 +18,14 @@ import com.shopflow.auth.dto.LoginRequest;
 import com.shopflow.auth.dto.RegisterRequest;
 import com.shopflow.auth.dto.ResetPasswordRequest;
 import com.shopflow.auth.dto.TokenResponse;
+import com.shopflow.auth.dto.ChangePasswordRequest;
 import com.shopflow.auth.dto.EmailOtpRequest;
 import com.shopflow.auth.entity.User;
 import com.shopflow.auth.entity.UserStatus;
 import com.shopflow.auth.exception.AccountLockedException;
 import com.shopflow.auth.exception.AccountNotActiveException;
 import com.shopflow.auth.exception.EmailAlreadyExistsException;
+import com.shopflow.auth.exception.IncorrectPasswordException;
 import com.shopflow.auth.exception.InvalidCredentialsException;
 import com.shopflow.auth.exception.InvalidOtpException;
 import com.shopflow.auth.exception.InvalidRefreshTokenException;
@@ -44,8 +48,9 @@ public class AuthService {
     private final RefreshTokenService refreshTokenService;
     private final Clock clock;
     private final ApplicationEventPublisher eventPublisher;
+    private final TokenRevocationService tokenRevocationService;
 
-    public AuthService(UserRepository userRepository, PasswordEncoder passwordEncoder, OtpService otpService, TokenService tokenService, RefreshTokenService refreshTokenService, Clock clock, ApplicationEventPublisher eventPublisher) {
+    public AuthService(UserRepository userRepository, PasswordEncoder passwordEncoder, OtpService otpService, TokenService tokenService, RefreshTokenService refreshTokenService, Clock clock, ApplicationEventPublisher eventPublisher, TokenRevocationService tokenRevocationService) {
         this.userRepository = userRepository;
         this.passwordEncoder = passwordEncoder;
         this.otpService = otpService;
@@ -53,6 +58,7 @@ public class AuthService {
         this.refreshTokenService = refreshTokenService;
         this.clock = clock;
         this.eventPublisher = eventPublisher;
+        this.tokenRevocationService = tokenRevocationService;
     }
 
     @Transactional
@@ -163,13 +169,7 @@ public class AuthService {
         otpService.verifyOtp(email, OtpPurpose.RESET_PASSWORD, request.otp());
 
         User user = findActiveUser(email);
-        user.setPasswordHash(passwordEncoder.encode(request.newPassword()));
-        user.setFailedLoginAttempts(0);
-        user.setLockedUntil(null);
-
-        refreshTokenService.revokeAllForUser(user.getId());
-
-        eventPublisher.publishEvent(PasswordChangedEvent.of(user.getId(), user.getEmail()));
+        applyNewPassword(user, request.newPassword());
     }
 
     private void sendOtpIfStatus(String rawEmail, UserStatus requiredStaus, OtpPurpose purpose) {
@@ -203,5 +203,46 @@ public class AuthService {
     
     private static String normalizeEmail(String email) {
         return email.trim().toLowerCase(Locale.ROOT);
+    }
+
+    @Transactional
+    public void logout(Jwt accessToken, String rawRefreshToken) {
+        UUID userId = UUID.fromString(accessToken.getSubject());
+        tokenRevocationService.revokeAccessToken(accessToken.getId(), accessToken.getExpiresAt());
+        refreshTokenService.revokeSession(rawRefreshToken, userId);
+    }
+
+    @Transactional
+    public void logoutAll(UUID userId) {
+        refreshTokenService.revokeAllForUser(userId);
+        tokenRevocationService.revokeAllAccessTokens(userId);
+    }
+
+    @Transactional
+    public void changePassword(UUID userId, ChangePasswordRequest request) {
+        User user = userRepository.findById(userId).filter(found -> found.getStatus() == UserStatus.ACTIVE)
+                                                    .orElseThrow(InvalidCredentialsException::new);
+
+        if(user.getPasswordHash() == null || !passwordEncoder.matches(request.currentPassword(), user.getPasswordHash())) {
+            throw new IncorrectPasswordException();
+        }
+        
+        applyNewPassword(user, request.newPassword());
+    }
+
+    @Transactional(readOnly = true)
+    public User getProfile(UUID userId) {
+        return userRepository.findById(userId).orElseThrow(InvalidCredentialsException::new);
+    }
+
+    private void applyNewPassword(User user, String newPassword) {
+        user.setPasswordHash(passwordEncoder.encode(newPassword));
+        user.setFailedLoginAttempts(0);
+        user.setLockedUntil(null);
+
+        refreshTokenService.revokeAllForUser(user.getId());
+        tokenRevocationService.revokeAllAccessTokens(user.getId());
+
+        eventPublisher.publishEvent(PasswordChangedEvent.of(user.getId(), user.getEmail()));
     }
 }

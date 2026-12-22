@@ -57,6 +57,11 @@ public class RefreshTokenService {
         return new Rotation(current.getUserId(), next.rawToken());
     }
 
+    public void revokeSession(String rawToken, UUID userId) {
+        repository.findByTokenHash(Sha256.hex(rawToken)).filter(token -> token.getUserId().equals(userId))
+                .ifPresent(token -> repository.revokeFamily(token.getFamilyId()));
+    }
+
     private StoredToken store(UUID userId, UUID familyId) {
         byte[] bytes = new byte[TOKEN_BYTES];
         secureRandom.nextBytes(bytes);

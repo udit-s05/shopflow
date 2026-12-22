@@ -167,4 +167,33 @@ class RefreshTokenServiceTest {
 
         assertThat(refreshTokenService.revokeAllForUser(USER_ID)).isEqualTo(3);
     }
+
+    // ---------- revokeSession (logout) ----------
+
+    @Test
+    void revokeSessionRevokesTheWholeFamilyOfThatToken() {
+        when(repository.findByTokenHash(Sha256.hex(RAW_TOKEN))).thenReturn(Optional.of(storedToken(RAW_TOKEN)));
+
+        refreshTokenService.revokeSession(RAW_TOKEN, USER_ID);
+
+        verify(repository).revokeFamily(FAMILY_ID);
+    }
+
+    @Test
+    void revokeSessionIgnoresARefreshTokenOfAnotherUser() {
+        when(repository.findByTokenHash(Sha256.hex(RAW_TOKEN))).thenReturn(Optional.of(storedToken(RAW_TOKEN)));
+
+        refreshTokenService.revokeSession(RAW_TOKEN, UUID.randomUUID());
+
+        verify(repository, never()).revokeFamily(any(UUID.class));
+    }
+
+    @Test
+    void revokeSessionIgnoresAnUnknownRefreshToken() {
+        when(repository.findByTokenHash(Sha256.hex("not-a-real-token"))).thenReturn(Optional.empty());
+
+        refreshTokenService.revokeSession("not-a-real-token", USER_ID);
+
+        verify(repository, never()).revokeFamily(any(UUID.class));
+    }
 }
