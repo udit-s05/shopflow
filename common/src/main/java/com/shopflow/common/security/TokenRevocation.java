@@ -11,6 +11,6 @@ public final class TokenRevocation {
     }
 
     public static String tokensValidAfter(String userId) {
-        return "tokens-valid-after:" + userId;
+        return "user:tokens-valid-after:" + userId;
     }
 }

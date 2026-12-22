@@ -29,7 +29,7 @@ class TokenRevocationServiceTest {
     private static final UUID USER_ID = UUID.randomUUID();
     private static final String JTI = "access-jti";
     private static final String DENYLIST_KEY = "denylist:" + JTI;
-    private static final String VALID_AFTER_KEY = "tokens-valid-after:" + USER_ID;
+    private static final String VALID_AFTER_KEY = "user:tokens-valid-after:" + USER_ID;
 
     @Mock
     private StringRedisTemplate redis;
