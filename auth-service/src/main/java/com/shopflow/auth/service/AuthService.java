@@ -172,10 +172,10 @@ public class AuthService {
         applyNewPassword(user, request.newPassword());
     }
 
-    private void sendOtpIfStatus(String rawEmail, UserStatus requiredStaus, OtpPurpose purpose) {
+    private void sendOtpIfStatus(String rawEmail, UserStatus requiredStatus, OtpPurpose purpose) {
         String email = normalizeEmail(rawEmail);
         boolean matches = userRepository.findByEmail(email)
-                .filter(user -> user.getStatus() == requiredStaus)
+                .filter(user -> user.getStatus() == requiredStatus)
                 .isPresent();
         if(matches) {
             otpService.sendOtp(email, purpose);
