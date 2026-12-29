@@ -21,11 +21,13 @@ public class TokenService {
     private final JwtEncoder jwtEncoder;
     private final JwtProperties props;
     private final Clock clock;
+    private final RefreshTokenService refreshTokenService;
 
-    public TokenService(JwtEncoder jwtEncoder, JwtProperties props, Clock clock) {
+    public TokenService(JwtEncoder jwtEncoder, JwtProperties props, Clock clock, RefreshTokenService refreshTokenService) {
         this.jwtEncoder = jwtEncoder;
         this.props = props;
         this.clock = clock;
+        this.refreshTokenService = refreshTokenService;
     }
 
     public String issueAccessToken(User user) {
@@ -49,7 +51,11 @@ public class TokenService {
     }
 
     public TokenResponse issueTokens(User user) {
-        String accessToken = issueAccessToken(user);
-        return new TokenResponse(accessToken, "Bearer", props.accessTokenTtl().toSeconds());
+        String refreshToken = refreshTokenService.create(user.getId(), UUID.randomUUID());
+        return withRefreshToken(user, refreshToken);
+    }
+
+    public TokenResponse withRefreshToken(User user, String refreshToken) {
+        return new TokenResponse(issueAccessToken(user), refreshToken, "Bearer", props.accessTokenTtl().toSeconds());
     }
 }

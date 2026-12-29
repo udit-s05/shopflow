@@ -2,6 +2,7 @@ package com.shopflow.auth.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -40,14 +41,14 @@ class TokenServiceTest {
     void setUp() throws Exception {
         RSAKey rsaKey = new RSAKeyGenerator(2048).keyID(KEY_ID).generate();
 
-        props = new JwtProperties(null, null, ISSUER, KEY_ID, Duration.ofMinutes(15));
+        props = new JwtProperties(null, null, ISSUER, KEY_ID, Duration.ofMinutes(15), Duration.ofDays(7));
         encoder = new NimbusJwtEncoder(new ImmutableJWKSet<>(new JWKSet(rsaKey)));
 
         NimbusJwtDecoder nimbusDecoder = NimbusJwtDecoder.withPublicKey(rsaKey.toRSAPublicKey()).build();
         nimbusDecoder.setJwtValidator(JwtValidators.createDefaultWithIssuer(ISSUER));
         decoder = nimbusDecoder;
 
-        tokenService = new TokenService(encoder, props, Clock.systemUTC());
+        tokenService = new TokenService(encoder, props, Clock.systemUTC(), mock(RefreshTokenService.class));
 
         user = new User();
         user.setId(UUID.randomUUID());
@@ -78,7 +79,7 @@ class TokenServiceTest {
     @Test
     void expiredTokenFailsDecode() {
         Clock oneHourAgo = Clock.offset(Clock.systemUTC(), Duration.ofHours(-1));
-        TokenService pastTokenService = new TokenService(encoder, props, oneHourAgo);
+        TokenService pastTokenService = new TokenService(encoder, props, oneHourAgo, mock(RefreshTokenService.class));
 
         String token = pastTokenService.issueAccessToken(user);
 

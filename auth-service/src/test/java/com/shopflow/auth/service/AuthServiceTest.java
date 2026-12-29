@@ -8,6 +8,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.time.Clock;
@@ -15,28 +16,37 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.Optional;
+import java.util.UUID;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.oauth2.jwt.Jwt;
 
+import com.shopflow.auth.dto.ChangePasswordRequest;
 import com.shopflow.auth.dto.LoginRequest;
 import com.shopflow.auth.dto.RegisterRequest;
+import com.shopflow.auth.dto.ResetPasswordRequest;
 import com.shopflow.auth.dto.TokenResponse;
-import com.shopflow.auth.dto.VerifyEmailRequest;
+import com.shopflow.auth.dto.EmailOtpRequest;
 import com.shopflow.auth.entity.Role;
 import com.shopflow.auth.entity.User;
 import com.shopflow.auth.entity.UserStatus;
 import com.shopflow.auth.exception.AccountLockedException;
 import com.shopflow.auth.exception.AccountNotActiveException;
 import com.shopflow.auth.exception.EmailAlreadyExistsException;
+import com.shopflow.auth.exception.IncorrectPasswordException;
 import com.shopflow.auth.exception.InvalidCredentialsException;
 import com.shopflow.auth.exception.InvalidOtpException;
+import com.shopflow.auth.exception.InvalidRefreshTokenException;
 import com.shopflow.auth.repository.UserRepository;
 import com.shopflow.common.event.OtpPurpose;
+import com.shopflow.common.event.PasswordChangedEvent;
 
 @ExtendWith (MockitoExtension.class)
 class AuthServiceTest {
@@ -57,12 +67,21 @@ class AuthServiceTest {
     @Mock
     private TokenService tokenService;
 
+    @Mock
+    private RefreshTokenService refreshTokenService;
+
+    @Mock
+    private ApplicationEventPublisher eventPublisher;
+
+    @Mock
+    private TokenRevocationService tokenRevocationService;
+
     private AuthService authService;
 
     @BeforeEach
     void setUp() {
         Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
-        authService = new AuthService(userRepository, passwordEncoder, otpService, tokenService, clock);
+        authService = new AuthService(userRepository, passwordEncoder, otpService, tokenService, refreshTokenService, clock, eventPublisher, tokenRevocationService);
     }
 
     private static User user(UserStatus status) {
@@ -113,7 +132,7 @@ class AuthServiceTest {
         User user = user(UserStatus.PENDING_VERIFICATION);
         when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user));
 
-        authService.verifyEmail(new VerifyEmailRequest("Alice@Example.com", "123456"));
+        authService.verifyEmail(new EmailOtpRequest("Alice@Example.com", "123456"));
 
         verify(otpService).verifyOtp(EMAIL, OtpPurpose.VERIFY_EMAIL, "123456");
         assertThat(user.getStatus()).isEqualTo(UserStatus.ACTIVE);
@@ -124,7 +143,7 @@ class AuthServiceTest {
         doThrow(new InvalidOtpException("Invalid OTP"))
                 .when(otpService).verifyOtp(EMAIL, OtpPurpose.VERIFY_EMAIL, "000000");
 
-        assertThatThrownBy(() -> authService.verifyEmail(new VerifyEmailRequest(EMAIL, "000000")))
+        assertThatThrownBy(() -> authService.verifyEmail(new EmailOtpRequest(EMAIL, "000000")))
                 .isInstanceOf(InvalidOtpException.class);
 
         verify(userRepository, never()).findByEmail(anyString());
@@ -158,7 +177,7 @@ class AuthServiceTest {
     void loginWithCorrectPasswordReturnsTokensAndClearsFailures() {
         User user = user(UserStatus.ACTIVE);
         user.setFailedLoginAttempts(3);
-        TokenResponse tokens = new TokenResponse("access-token", "Bearer", 900);
+        TokenResponse tokens = new TokenResponse("access-token", "refresh-token", "Bearer", 900);
         when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user));
         when(passwordEncoder.matches("secret123", HASH)).thenReturn(true);
         when(tokenService.issueTokens(user)).thenReturn(tokens);
@@ -225,7 +244,7 @@ class AuthServiceTest {
     void expiredLockAllowsLoginAgain() {
         User user = user(UserStatus.ACTIVE);
         user.setLockedUntil(NOW.minus(Duration.ofMinutes(1)));
-        TokenResponse tokens = new TokenResponse("access-token", "Bearer", 900);
+        TokenResponse tokens = new TokenResponse("access-token", "refresh-token", "Bearer", 900);
         when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user));
         when(passwordEncoder.matches("secret123", HASH)).thenReturn(true);
         when(tokenService.issueTokens(user)).thenReturn(tokens);
@@ -245,5 +264,224 @@ class AuthServiceTest {
                 .hasMessage("Email not verified");
 
         verify(tokenService, never()).issueTokens(any(User.class));
+    }
+
+    // ---------- refresh ----------
+
+    @Test
+    void refreshReturnsANewPairForAnActiveUser() {
+        UUID userId = UUID.randomUUID();
+        User user = user(UserStatus.ACTIVE);
+        TokenResponse tokens = new TokenResponse("access-token", "new-refresh", "Bearer", 900);
+        when(refreshTokenService.rotate("old-refresh")).thenReturn(new RefreshTokenService.Rotation(userId, "new-refresh"));
+        when(userRepository.findById(userId)).thenReturn(Optional.of(user));
+        when(tokenService.withRefreshToken(user, "new-refresh")).thenReturn(tokens);
+
+        assertThat(authService.refresh("old-refresh")).isEqualTo(tokens);
+    }
+
+    @Test
+    void refreshForADisabledUserIsRejected() {
+        UUID userId = UUID.randomUUID();
+        when(refreshTokenService.rotate("old-refresh")).thenReturn(new RefreshTokenService.Rotation(userId, "new-refresh"));
+        when(userRepository.findById(userId)).thenReturn(Optional.of(user(UserStatus.DISABLED)));
+
+        assertThatThrownBy(() -> authService.refresh("old-refresh"))
+                .isInstanceOf(InvalidRefreshTokenException.class);
+
+        verify(tokenService, never()).withRefreshToken(any(User.class), anyString());
+    }
+
+    // ---------- OTP login ----------
+
+    @Test
+    void requestLoginOtpSendsCodeToActiveUser() {
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user(UserStatus.ACTIVE)));
+
+        authService.requestLoginOtp(" Alice@Example.com ");
+
+        verify(otpService).sendOtp(EMAIL, OtpPurpose.LOGIN);
+    }
+
+    @Test
+    void requestLoginOtpIgnoresUnknownOrUnverifiedEmail() {
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user(UserStatus.PENDING_VERIFICATION)));
+        when(userRepository.findByEmail("nobody@example.com")).thenReturn(Optional.empty());
+
+        authService.requestLoginOtp(EMAIL);
+        authService.requestLoginOtp("nobody@example.com");
+
+        verify(otpService, never()).sendOtp(anyString(), any(OtpPurpose.class));
+    }
+
+    @Test
+    void loginWithOtpReturnsTokensForActiveUser() {
+        User user = user(UserStatus.ACTIVE);
+        TokenResponse tokens = new TokenResponse("access-token", "refresh-token", "Bearer", 900);
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user));
+        when(tokenService.issueTokens(user)).thenReturn(tokens);
+
+        assertThat(authService.loginWithOtp(new EmailOtpRequest("Alice@Example.com", "123456"))).isEqualTo(tokens);
+        verify(otpService).verifyOtp(EMAIL, OtpPurpose.LOGIN, "123456");
+    }
+
+    @Test
+    void loginWithWrongOtpNeverIssuesTokens() {
+        doThrow(new InvalidOtpException("Invalid OTP"))
+                .when(otpService).verifyOtp(EMAIL, OtpPurpose.LOGIN, "000000");
+
+        assertThatThrownBy(() -> authService.loginWithOtp(new EmailOtpRequest(EMAIL, "000000")))
+                .isInstanceOf(InvalidOtpException.class);
+
+        verify(userRepository, never()).findByEmail(anyString());
+        verify(tokenService, never()).issueTokens(any(User.class));
+    }
+
+    // ---------- forgot / reset password ----------
+
+    @Test
+    void forgotPasswordSendsResetCodeToActiveUser() {
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user(UserStatus.ACTIVE)));
+
+        authService.forgotPassword(EMAIL);
+
+        verify(otpService).sendOtp(EMAIL, OtpPurpose.RESET_PASSWORD);
+    }
+
+    @Test
+    void resetPasswordChangesHashClearsLockoutRevokesTokensAndPublishesEvent() {
+        UUID userId = UUID.randomUUID();
+        User user = user(UserStatus.ACTIVE);
+        user.setId(userId);
+        user.setFailedLoginAttempts(3);
+        user.setLockedUntil(NOW.plus(Duration.ofMinutes(10)));
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user));
+        when(passwordEncoder.encode("newSecret1")).thenReturn("new-hash");
+
+        authService.resetPassword(new ResetPasswordRequest("Alice@Example.com", "123456", "newSecret1"));
+
+        verify(otpService).verifyOtp(EMAIL, OtpPurpose.RESET_PASSWORD, "123456");
+        assertThat(user.getPasswordHash()).isEqualTo("new-hash");
+        assertThat(user.getFailedLoginAttempts()).isZero();
+        assertThat(user.getLockedUntil()).isNull();
+        verify(refreshTokenService).revokeAllForUser(userId);
+        verify(tokenRevocationService).revokeAllAccessTokens(userId);
+
+        ArgumentCaptor<PasswordChangedEvent> event = ArgumentCaptor.forClass(PasswordChangedEvent.class);
+        verify(eventPublisher).publishEvent(event.capture());
+        assertThat(event.getValue().userId()).isEqualTo(userId);
+        assertThat(event.getValue().email()).isEqualTo(EMAIL);
+    }
+
+    @Test
+    void resetPasswordWithWrongOtpChangesNothing() {
+        doThrow(new InvalidOtpException("Invalid OTP"))
+                .when(otpService).verifyOtp(EMAIL, OtpPurpose.RESET_PASSWORD, "000000");
+
+        assertThatThrownBy(() -> authService.resetPassword(new ResetPasswordRequest(EMAIL, "000000", "newSecret1")))
+                .isInstanceOf(InvalidOtpException.class);
+
+        verify(passwordEncoder, never()).encode(anyString());
+        verifyNoInteractions(refreshTokenService, tokenRevocationService, eventPublisher);
+    }
+
+    // ---------- logout ----------
+
+    @Test
+    void logoutDenylistsTheAccessTokenAndRevokesOnlyThatSession() {
+        UUID userId = UUID.randomUUID();
+        Instant expiresAt = NOW.plus(Duration.ofMinutes(10));
+        Jwt accessToken = Jwt.withTokenValue("access-token")
+                .header("alg", "RS256")
+                .subject(userId.toString())
+                .jti("access-jti")
+                .issuedAt(NOW.minus(Duration.ofMinutes(5)))
+                .expiresAt(expiresAt)
+                .build();
+
+        authService.logout(accessToken, "refresh-token");
+
+        verify(tokenRevocationService).revokeAccessToken("access-jti", expiresAt);
+        verify(refreshTokenService).revokeSession("refresh-token", userId);
+        verify(refreshTokenService, never()).revokeAllForUser(any(UUID.class));
+        verify(tokenRevocationService, never()).revokeAllAccessTokens(any(UUID.class));
+    }
+
+    @Test
+    void logoutAllRevokesEveryRefreshTokenAndEveryAccessToken() {
+        UUID userId = UUID.randomUUID();
+
+        authService.logoutAll(userId);
+
+        verify(refreshTokenService).revokeAllForUser(userId);
+        verify(tokenRevocationService).revokeAllAccessTokens(userId);
+    }
+
+    // ---------- change password ----------
+
+    @Test
+    void changePasswordWithCorrectCurrentPasswordAppliesTheNewOneEverywhere() {
+        UUID userId = UUID.randomUUID();
+        User user = user(UserStatus.ACTIVE);
+        user.setId(userId);
+        user.setFailedLoginAttempts(2);
+        when(userRepository.findById(userId)).thenReturn(Optional.of(user));
+        when(passwordEncoder.matches("secret123", HASH)).thenReturn(true);
+        when(passwordEncoder.encode("newSecret1")).thenReturn("new-hash");
+
+        authService.changePassword(userId, new ChangePasswordRequest("secret123", "newSecret1"));
+
+        assertThat(user.getPasswordHash()).isEqualTo("new-hash");
+        assertThat(user.getFailedLoginAttempts()).isZero();
+        verify(refreshTokenService).revokeAllForUser(userId);
+        verify(tokenRevocationService).revokeAllAccessTokens(userId);
+        verify(eventPublisher).publishEvent(any(PasswordChangedEvent.class));
+    }
+
+    @Test
+    void changePasswordWithWrongCurrentPasswordChangesNothing() {
+        UUID userId = UUID.randomUUID();
+        User user = user(UserStatus.ACTIVE);
+        when(userRepository.findById(userId)).thenReturn(Optional.of(user));
+        when(passwordEncoder.matches("wrong-pass1", HASH)).thenReturn(false);
+
+        assertThatThrownBy(() -> authService.changePassword(userId, new ChangePasswordRequest("wrong-pass1", "newSecret1")))
+                .isInstanceOf(IncorrectPasswordException.class);
+
+        assertThat(user.getPasswordHash()).isEqualTo(HASH);
+        verify(passwordEncoder, never()).encode(anyString());
+        verifyNoInteractions(refreshTokenService, tokenRevocationService, eventPublisher);
+    }
+
+    @Test
+    void changePasswordForADisabledUserIsRejectedWithoutCheckingThePassword() {
+        UUID userId = UUID.randomUUID();
+        when(userRepository.findById(userId)).thenReturn(Optional.of(user(UserStatus.DISABLED)));
+
+        assertThatThrownBy(() -> authService.changePassword(userId, new ChangePasswordRequest("secret123", "newSecret1")))
+                .isInstanceOf(InvalidCredentialsException.class);
+
+        verify(passwordEncoder, never()).matches(anyString(), anyString());
+        verify(passwordEncoder, never()).encode(anyString());
+    }
+
+    // ---------- me ----------
+
+    @Test
+    void getProfileReturnsTheUserFromTheTokenSubject() {
+        UUID userId = UUID.randomUUID();
+        User user = user(UserStatus.ACTIVE);
+        when(userRepository.findById(userId)).thenReturn(Optional.of(user));
+
+        assertThat(authService.getProfile(userId)).isSameAs(user);
+    }
+
+    @Test
+    void getProfileForADeletedUserIsRejected() {
+        UUID userId = UUID.randomUUID();
+        when(userRepository.findById(userId)).thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> authService.getProfile(userId))
+                .isInstanceOf(InvalidCredentialsException.class);
     }
 }

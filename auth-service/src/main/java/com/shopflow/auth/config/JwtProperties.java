@@ -10,5 +10,6 @@ public record JwtProperties(
     Resource publicKeyLocation,
     String issuer,
     String keyId,
-    Duration accessTokenTtl
+    Duration accessTokenTtl,
+    Duration refreshTokenTtl
 ) {}

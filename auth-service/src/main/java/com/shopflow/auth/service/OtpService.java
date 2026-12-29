@@ -31,12 +31,15 @@ public class OtpService {
         this.otpSender = otpSender;
     }
     
-    public void sendOtp(String email, OtpPurpose purpose) {
+    public void checkRequestLimit(String email) {
         long count = incrementWithTtl(requestsKey(email), REQUEST_WINDOW);
-
-        if(count > MAX_REQUESTS) {
+        if (count > MAX_REQUESTS) {
             throw new TooManyRequestsException("OTP limit reached, try again later");
         }
+    }
+
+    public void sendOtp(String email, OtpPurpose purpose) {
+        checkRequestLimit(email);
 
         String otp = String.format("%06d", secureRandom.nextInt(1_000_000));
         redis.opsForValue().set(otpKey(purpose, email), sha256(otp), OTP_TTL);
