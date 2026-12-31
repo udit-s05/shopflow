@@ -90,4 +90,9 @@ public class GlobalExceptionHandler {
     public ResponseEntity<ApiError> handleIncorrectPassword(IncorrectPasswordException ex, HttpServletRequest req) {
         return build(HttpStatus.BAD_REQUEST, ex.getMessage(), req);
     }
+
+    @ExceptionHandler(GoogleLoginException.class) 
+    public ResponseEntity<ApiError> handleGoogleLogin(GoogleLoginException ex, HttpServletRequest req) {
+        return build(HttpStatus.UNAUTHORIZED, ex.getMessage(), req);
+    }
 }
