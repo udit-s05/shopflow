@@ -22,6 +22,7 @@ import org.springframework.data.redis.core.ValueOperations;
 
 import com.shopflow.auth.exception.InvalidOtpException;
 import com.shopflow.auth.exception.TooManyRequestsException;
+import com.shopflow.auth.util.Sha256;
 import com.shopflow.common.event.OtpPurpose;
 
 @ExtendWith (MockitoExtension.class)
@@ -62,7 +63,7 @@ class OtpServiceTest {
         String otp = otpCaptor.getValue();
 
         assertThat(otp).matches("\\d{6}");
-        verify(valueOps).set(OTP_KEY, OtpService.sha256(otp), Duration.ofMinutes(5));
+        verify(valueOps).set(OTP_KEY, Sha256.hex(otp), Duration.ofMinutes(5));
         verify(redis).expire(REQUESTS_KEY, Duration.ofMinutes(15));
         verify(redis).delete(ATTEMPTS_KEY);
     }
@@ -89,7 +90,7 @@ class OtpServiceTest {
 
     @Test 
     void sixthWrongAttemptDeletesTheOtp() {
-        when(valueOps.get(OTP_KEY)).thenReturn(OtpService.sha256("123456"));
+        when(valueOps.get(OTP_KEY)).thenReturn(Sha256.hex("123456"));
         when(valueOps.increment(ATTEMPTS_KEY)).thenReturn(6L);
 
         assertThatThrownBy(() -> otpService.verifyOtp(EMAIL, PURPOSE, "000000"))
@@ -101,7 +102,7 @@ class OtpServiceTest {
 
     @Test 
     void correctOtpPassesAndIsDeleted() {
-        when(valueOps.get(OTP_KEY)).thenReturn(OtpService.sha256("123456"));
+        when(valueOps.get(OTP_KEY)).thenReturn(Sha256.hex("123456"));
         when(valueOps.increment(ATTEMPTS_KEY)).thenReturn(1L);
 
         otpService.verifyOtp(EMAIL, PURPOSE, "123456");
@@ -112,7 +113,7 @@ class OtpServiceTest {
     
     @Test 
     void wrongOtpIsRejectedButCodeIsKept() {
-        when(valueOps.get(OTP_KEY)).thenReturn(OtpService.sha256("123456"));
+        when(valueOps.get(OTP_KEY)).thenReturn(Sha256.hex("123456"));
         when(valueOps.increment(ATTEMPTS_KEY)).thenReturn(2L);
         when(redis.getExpire(ATTEMPTS_KEY)).thenReturn(300L);
 

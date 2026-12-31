@@ -25,10 +25,12 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.oauth2.jwt.Jwt;
 
 import com.shopflow.auth.dto.ChangePasswordRequest;
+import com.shopflow.auth.dto.GoogleProfile;
 import com.shopflow.auth.dto.LoginRequest;
 import com.shopflow.auth.dto.RegisterRequest;
 import com.shopflow.auth.dto.ResetPasswordRequest;
@@ -40,6 +42,7 @@ import com.shopflow.auth.entity.UserStatus;
 import com.shopflow.auth.exception.AccountLockedException;
 import com.shopflow.auth.exception.AccountNotActiveException;
 import com.shopflow.auth.exception.EmailAlreadyExistsException;
+import com.shopflow.auth.exception.GoogleLoginException;
 import com.shopflow.auth.exception.IncorrectPasswordException;
 import com.shopflow.auth.exception.InvalidCredentialsException;
 import com.shopflow.auth.exception.InvalidOtpException;
@@ -335,6 +338,120 @@ class AuthServiceTest {
 
         verify(userRepository, never()).findByEmail(anyString());
         verify(tokenService, never()).issueTokens(any(User.class));
+    }
+
+    // ---------- Google login ----------
+
+    @Test
+    void googleLoginWithoutAVerifiedEmailIsRejectedBeforeAnyLookup() {
+        assertThatThrownBy(() -> authService.loginWithGoogle(new GoogleProfile(EMAIL, false, "Alice")))
+                .isInstanceOf(GoogleLoginException.class);
+        assertThatThrownBy(() -> authService.loginWithGoogle(new GoogleProfile(null, true, "Alice")))
+                .isInstanceOf(GoogleLoginException.class);
+
+        verifyNoInteractions(userRepository, tokenService);
+    }
+
+    @Test
+    void googleLoginWithANewEmailCreatesAnActiveUserWithoutAPassword() {
+        TokenResponse tokens = new TokenResponse("access", "refresh", "Bearer", 900);
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.empty());
+        when(userRepository.saveAndFlush(any(User.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        when(tokenService.issueTokens(any(User.class))).thenReturn(tokens);
+
+        TokenResponse result = authService.loginWithGoogle(new GoogleProfile("Alice@Example.com", true, " Alice "));
+
+        assertThat(result).isEqualTo(tokens);
+        User saved = savedUser();
+        assertThat(saved.getEmail()).isEqualTo(EMAIL);
+        assertThat(saved.getFullName()).isEqualTo("Alice");
+        assertThat(saved.getPasswordHash()).isNull();
+        assertThat(saved.getStatus()).isEqualTo(UserStatus.ACTIVE);
+        assertThat(saved.getRole()).isEqualTo(Role.USER);
+        verify(tokenService).issueTokens(saved);
+    }
+
+    @Test
+    void googleLoginForAnActiveUserKeepsTheAccountAsItIs() {
+        User user = user(UserStatus.ACTIVE);
+        TokenResponse tokens = new TokenResponse("access", "refresh", "Bearer", 900);
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user));
+        when(tokenService.issueTokens(user)).thenReturn(tokens);
+
+        TokenResponse result = authService.loginWithGoogle(new GoogleProfile(EMAIL, true, "Google Name"));
+
+        assertThat(result).isEqualTo(tokens);
+        assertThat(user.getPasswordHash()).isEqualTo(HASH);
+        assertThat(user.getFullName()).isEqualTo("Alice");
+        verify(userRepository, never()).saveAndFlush(any(User.class));
+    }
+
+    /** Whoever registered this email never proved they own it, so their password must stop working. */
+    @Test
+    void googleLoginActivatesAPendingUserAndClearsTheOldPassword() {
+        User user = user(UserStatus.PENDING_VERIFICATION);
+        TokenResponse tokens = new TokenResponse("access", "refresh", "Bearer", 900);
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user));
+        when(userRepository.saveAndFlush(user)).thenReturn(user);
+        when(tokenService.issueTokens(user)).thenReturn(tokens);
+
+        TokenResponse result = authService.loginWithGoogle(new GoogleProfile(EMAIL, true, "Google Name"));
+
+        assertThat(result).isEqualTo(tokens);
+        assertThat(user.getStatus()).isEqualTo(UserStatus.ACTIVE);
+        assertThat(user.getPasswordHash()).isNull();
+        assertThat(user.getFullName()).isEqualTo("Google Name");
+    }
+
+    @Test
+    void googleLoginForADisabledUserIsRejected() {
+        User user = user(UserStatus.DISABLED);
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user));
+
+        assertThatThrownBy(() -> authService.loginWithGoogle(new GoogleProfile(EMAIL, true, "Alice")))
+                .isInstanceOf(AccountNotActiveException.class)
+                .hasMessage("Account disabled");
+
+        assertThat(user.getStatus()).isEqualTo(UserStatus.DISABLED);
+        verify(userRepository, never()).saveAndFlush(any(User.class));
+        verifyNoInteractions(tokenService);
+    }
+
+    @Test
+    void googleLoginThatLosesARaceForTheSameEmailIsRejected() {
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.empty());
+        when(userRepository.saveAndFlush(any(User.class))).thenThrow(new DataIntegrityViolationException("duplicate email"));
+
+        assertThatThrownBy(() -> authService.loginWithGoogle(new GoogleProfile(EMAIL, true, "Alice")))
+                .isInstanceOf(GoogleLoginException.class);
+
+        verifyNoInteractions(tokenService);
+    }
+
+    @Test
+    void googleLoginWithoutANameUsesTheStartOfTheEmail() {
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.empty());
+        when(userRepository.saveAndFlush(any(User.class))).thenAnswer(invocation -> invocation.getArgument(0));
+
+        authService.loginWithGoogle(new GoogleProfile(EMAIL, true, "  "));
+
+        assertThat(savedUser().getFullName()).isEqualTo("alice");
+    }
+
+    @Test
+    void googleLoginCutsALongNameToTheColumnSize() {
+        when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.empty());
+        when(userRepository.saveAndFlush(any(User.class))).thenAnswer(invocation -> invocation.getArgument(0));
+
+        authService.loginWithGoogle(new GoogleProfile(EMAIL, true, "a".repeat(150)));
+
+        assertThat(savedUser().getFullName()).isEqualTo("a".repeat(100));
+    }
+
+    private User savedUser() {
+        ArgumentCaptor<User> saved = ArgumentCaptor.forClass(User.class);
+        verify(userRepository).saveAndFlush(saved.capture());
+        return saved.getValue();
     }
 
     // ---------- forgot / reset password ----------

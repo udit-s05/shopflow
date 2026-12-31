@@ -17,6 +17,7 @@ import com.shopflow.auth.dto.ChangePasswordRequest;
 import com.shopflow.auth.dto.EmailOtpRequest;
 import com.shopflow.auth.service.AuthService;
 
+import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import jakarta.validation.Valid;
 
 import java.util.UUID;
@@ -92,24 +93,28 @@ public class AuthController {
         return new MessageResponse("Password changed. Please log in with your new password.");
     }
 
+    @SecurityRequirement(name = "bearerAuth")
     @PostMapping("/logout")
     public MessageResponse logout(@AuthenticationPrincipal Jwt jwt, @Valid @RequestBody RefreshRequest request) {
         authService.logout(jwt, request.refreshToken());
         return new MessageResponse("Logged out.");
     }
 
+    @SecurityRequirement(name = "bearerAuth")
     @PostMapping("/logout-all")
     public MessageResponse logoutAll(@AuthenticationPrincipal Jwt jwt) {
         authService.logoutAll(userId(jwt));
         return new MessageResponse("Logged out from all devices.");
     }
     
+    @SecurityRequirement(name = "bearerAuth")
     @PostMapping("/change-password")
     public MessageResponse changePassword(@AuthenticationPrincipal Jwt jwt, @Valid @RequestBody ChangePasswordRequest request) {
         authService.changePassword(userId(jwt), request);
         return new MessageResponse("Password changed. Please log in again.");
     }
     
+    @SecurityRequirement(name = "bearerAuth")
     @GetMapping("/me")
     public UserProfileResponse me(@AuthenticationPrincipal Jwt jwt) {
         return UserProfileResponse.from(authService.getProfile(userId(jwt)));

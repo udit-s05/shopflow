@@ -26,6 +26,7 @@ public class SecurityConfig {
                         .authenticated()
                         .requestMatchers("/auth/**", "/.well-known/**").permitAll()
                         .requestMatchers("/actuator/health/**", "/actuator/info", "/error").permitAll()
+                        .requestMatchers("/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs/**").permitAll()
                         .anyRequest().authenticated())
             .oauth2ResourceServer(oauth2 -> oauth2.jwt(Customizer.withDefaults()))
             .addFilterAfter(new RevokedTokenFilter(revocationService), BearerTokenAuthenticationFilter.class);

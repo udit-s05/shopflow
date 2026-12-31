@@ -2,7 +2,13 @@ package com.shopflow.auth.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -10,6 +16,7 @@ import java.util.UUID;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.security.oauth2.jwt.BadJwtException;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
@@ -24,6 +31,7 @@ import com.nimbusds.jose.jwk.RSAKey;
 import com.nimbusds.jose.jwk.gen.RSAKeyGenerator;
 import com.nimbusds.jose.jwk.source.ImmutableJWKSet;
 import com.shopflow.auth.config.JwtProperties;
+import com.shopflow.auth.dto.TokenResponse;
 import com.shopflow.auth.entity.User;
 
 class TokenServiceTest {
@@ -34,6 +42,7 @@ class TokenServiceTest {
     private JwtProperties props;
     private JwtEncoder encoder;
     private JwtDecoder decoder;
+    private RefreshTokenService refreshTokenService;
     private TokenService tokenService;
     private User user;
 
@@ -48,7 +57,8 @@ class TokenServiceTest {
         nimbusDecoder.setJwtValidator(JwtValidators.createDefaultWithIssuer(ISSUER));
         decoder = nimbusDecoder;
 
-        tokenService = new TokenService(encoder, props, Clock.systemUTC(), mock(RefreshTokenService.class));
+        refreshTokenService = mock(RefreshTokenService.class);
+        tokenService = new TokenService(encoder, props, Clock.systemUTC(), refreshTokenService);
 
         user = new User();
         user.setId(UUID.randomUUID());
@@ -97,5 +107,37 @@ class TokenServiceTest {
 
         assertThatThrownBy(() -> attackerDecoder.decode(token))
                 .isInstanceOf(BadJwtException.class);
+    }
+
+    @Test
+    void issueTokensReturnsAnAccessTokenAndANewRefreshToken() {
+        when(refreshTokenService.create(eq(user.getId()), any(UUID.class))).thenReturn("refresh-token");
+
+        TokenResponse tokens = tokenService.issueTokens(user);
+
+        assertThat(decoder.decode(tokens.accessToken()).getSubject()).isEqualTo(user.getId().toString());
+        assertThat(tokens.refreshToken()).isEqualTo("refresh-token");
+        assertThat(tokens.tokenType()).isEqualTo("Bearer");
+        assertThat(tokens.expiresIn()).isEqualTo(900);
+    }
+
+    /** Each login is its own family, so logging out on one device leaves the others logged in. */
+    @Test
+    void everyLoginStartsItsOwnRefreshTokenFamily() {
+        tokenService.issueTokens(user);
+        tokenService.issueTokens(user);
+
+        ArgumentCaptor<UUID> family = ArgumentCaptor.forClass(UUID.class);
+        verify(refreshTokenService, times(2)).create(eq(user.getId()), family.capture());
+        assertThat(family.getAllValues()).doesNotHaveDuplicates();
+    }
+
+    @Test
+    void withRefreshTokenKeepsTheGivenTokenAndCreatesNoOther() {
+        TokenResponse tokens = tokenService.withRefreshToken(user, "rotated-token");
+
+        assertThat(tokens.refreshToken()).isEqualTo("rotated-token");
+        assertThat(decoder.decode(tokens.accessToken()).getSubject()).isEqualTo(user.getId().toString());
+        verifyNoInteractions(refreshTokenService);
     }
 }

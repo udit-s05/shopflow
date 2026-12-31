@@ -20,11 +20,13 @@ import com.shopflow.auth.dto.ResetPasswordRequest;
 import com.shopflow.auth.dto.TokenResponse;
 import com.shopflow.auth.dto.ChangePasswordRequest;
 import com.shopflow.auth.dto.EmailOtpRequest;
+import com.shopflow.auth.dto.GoogleProfile;
 import com.shopflow.auth.entity.User;
 import com.shopflow.auth.entity.UserStatus;
 import com.shopflow.auth.exception.AccountLockedException;
 import com.shopflow.auth.exception.AccountNotActiveException;
 import com.shopflow.auth.exception.EmailAlreadyExistsException;
+import com.shopflow.auth.exception.GoogleLoginException;
 import com.shopflow.auth.exception.IncorrectPasswordException;
 import com.shopflow.auth.exception.InvalidCredentialsException;
 import com.shopflow.auth.exception.InvalidOtpException;
@@ -200,6 +202,19 @@ public class AuthService {
             user.setFailedLoginAttempts(attempts);
         }
     }
+
+    private User saveGoogleUser(User user) {
+        try {
+            return userRepository.saveAndFlush(user);
+        } catch (DataIntegrityViolationException ex) {
+            throw new GoogleLoginException("Google login failed, please try again");
+        }
+    }
+
+    private static String googleFullName(GoogleProfile profile, String email) {
+        String name = profile.fullName() == null || profile.fullName().isBlank() ? email.substring(0, email.indexOf('@')) : profile.fullName().trim();
+        return name.length() > 100 ? name.substring(0, 100) : name;
+    }
     
     private static String normalizeEmail(String email) {
         return email.trim().toLowerCase(Locale.ROOT);
@@ -244,5 +259,31 @@ public class AuthService {
         tokenRevocationService.revokeAllAccessTokens(user.getId());
 
         eventPublisher.publishEvent(PasswordChangedEvent.of(user.getId(), user.getEmail()));
+    }
+
+    @Transactional
+    public TokenResponse loginWithGoogle(GoogleProfile profile) {
+        if(profile.email() == null || !profile.emailVerified()) {
+            throw new GoogleLoginException("Google account email is not verified");
+        }
+
+        String email = normalizeEmail(profile.email());
+        User user = userRepository.findByEmail(email).orElseGet(() -> {
+            User created = new User();
+            created.setEmail(email);
+            return created;
+        });
+
+        if(user.getStatus() == UserStatus.DISABLED) {
+            throw new AccountNotActiveException("Account disabled");
+        }
+
+        if(user.getStatus() == UserStatus.PENDING_VERIFICATION) {
+            user.setPasswordHash(null);
+            user.setFullName(googleFullName(profile, email));
+            user.setStatus(UserStatus.ACTIVE);
+            user = saveGoogleUser(user);
+        }
+        return tokenService.issueTokens(user);
     }
 }
