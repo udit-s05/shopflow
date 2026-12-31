@@ -2,16 +2,15 @@ package com.shopflow.auth.service;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.time.Duration;
-import java.util.HexFormat;
 
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
 import com.shopflow.auth.exception.InvalidOtpException;
 import com.shopflow.auth.exception.TooManyRequestsException;
+import com.shopflow.auth.util.Sha256;
 import com.shopflow.common.event.OtpPurpose;
 
 @Service 
@@ -42,7 +41,7 @@ public class OtpService {
         checkRequestLimit(email);
 
         String otp = String.format("%06d", secureRandom.nextInt(1_000_000));
-        redis.opsForValue().set(otpKey(purpose, email), sha256(otp), OTP_TTL);
+        redis.opsForValue().set(otpKey(purpose, email), Sha256.hex(otp), OTP_TTL);
         redis.delete(attemptsKey(purpose, email));
 
         otpSender.send(email, otp, purpose);
@@ -64,7 +63,7 @@ public class OtpService {
         }
 
         byte[] expected = stored.getBytes(StandardCharsets.UTF_8);
-        byte[] actual = sha256(otp).getBytes(StandardCharsets.UTF_8);
+        byte[] actual = Sha256.hex(otp).getBytes(StandardCharsets.UTF_8);
         if(!MessageDigest.isEqual(expected, actual)) {
             throw new InvalidOtpException("Invalid OTP");
         }
@@ -100,14 +99,5 @@ public class OtpService {
 
     static String requestsKey(String email) {
         return "otp:requests:" + email;
-    }
-
-    static String sha256(String value) {
-        try {
-            byte[] hash = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
-            return HexFormat.of().formatHex(hash);
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("SHA-256 not available", e);
-        }
     }
 }
