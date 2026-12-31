@@ -10,7 +10,7 @@ import org.springframework.security.web.SecurityFilterChain;
 import com.shopflow.auth.security.GoogleLoginHandler;
 
 @Configuration
-public class GoogleLooginConfig {
+public class GoogleLoginConfig {
 
     @Bean
     @Order(1)
